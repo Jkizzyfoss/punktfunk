@@ -15,10 +15,16 @@ TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 
 # The macOS library is universal: Apple silicon and Intel. Simulators stay arm64-only.
 # MAC_TARGETS=aarch64-apple-darwin builds a library for Apple silicon alone.
-read -ra TARGETS_MAC <<< "${MAC_TARGETS:-aarch64-apple-darwin x86_64-apple-darwin}"
+# BUILD_MAC=0 skips the macOS slices altogether (the xcframework then holds only the other slices).
+# BUILD_IOS=1 adds iOS device + simulator slices (rustup targets aarch64-apple-ios{,-sim});
+# BUILD_IOS_SIM=0 with BUILD_IOS=1 adds only the device slice.
+MAC_TARGETS="${MAC_TARGETS-aarch64-apple-darwin x86_64-apple-darwin}"
+read -ra TARGETS_MAC <<< "$MAC_TARGETS"
 # Extra cargo features for the macOS slices alone. `hands` also needs PF_HANDS_LIB_DIR.
 MAC_FEATURES="${MAC_FEATURES:-}"
+BUILD_MAC="${BUILD_MAC:-1}"
 BUILD_IOS="${BUILD_IOS:-0}" # BUILD_IOS=1 adds iOS device + simulator slices (rustup targets aarch64-apple-ios{,-sim})
+BUILD_IOS_SIM="${BUILD_IOS_SIM:-$BUILD_IOS}" # 0 with BUILD_IOS=1: device slice only
 BUILD_TVOS="${BUILD_TVOS:-0}" # BUILD_TVOS=1 adds tvOS slices, std built from rust-src with $NIGHTLY
 BUILD_VISIONOS="${BUILD_VISIONOS:-0}" # BUILD_VISIONOS=1 adds visionOS slices, same $NIGHTLY
 
@@ -128,15 +134,23 @@ fi
 
 # Deployment targets must match Package.swift's platforms, or every consumer link emits
 # "object file was built for newer macOS version" warnings.
-skia_fetch "${TARGETS_MAC[@]}"
-for t in "${TARGETS_MAC[@]}"; do
-    MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --release -p punktfunk-client-apple --target "$t" \
-        ${MAC_FEATURES:+--features "$MAC_FEATURES"}
-done
+if [[ "$BUILD_MAC" == "1" ]]; then
+    skia_fetch "${TARGETS_MAC[@]}"
+    for t in "${TARGETS_MAC[@]}"; do
+        MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --release -p punktfunk-client-apple --target "$t" \
+            ${MAC_FEATURES:+--features "$MAC_FEATURES"}
+    done
+fi
 if [[ "$BUILD_IOS" == "1" ]]; then
-    skia_fetch aarch64-apple-ios aarch64-apple-ios-sim
+    if [[ "$BUILD_IOS_SIM" == "1" ]]; then
+        skia_fetch aarch64-apple-ios aarch64-apple-ios-sim
+    else
+        skia_fetch aarch64-apple-ios
+    fi
     IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo build --release -p punktfunk-client-apple --target aarch64-apple-ios
-    IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo build --release -p punktfunk-client-apple --target aarch64-apple-ios-sim
+    if [[ "$BUILD_IOS_SIM" == "1" ]]; then
+        IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo build --release -p punktfunk-client-apple --target aarch64-apple-ios-sim
+    fi
 fi
 if [[ "$BUILD_TVOS" == "1" ]]; then
     skia_fetch aarch64-apple-tvos aarch64-apple-tvos-sim
@@ -156,11 +170,14 @@ fi
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
-mkdir -p "$STAGE/macos"
-MAC_LIBS=()
-for t in "${TARGETS_MAC[@]}"; do MAC_LIBS+=("$TARGET_DIR/$t/release/libpunktfunk_apple.a"); done
-lipo -create "${MAC_LIBS[@]}" \
-    -output "$STAGE/macos/libpunktfunk_apple.a"
+if [[ "$BUILD_MAC" == "1" ]]; then
+    mkdir -p "$STAGE/macos"
+    MAC_LIBS=()
+    for t in "${TARGETS_MAC[@]}"; do MAC_LIBS+=("$TARGET_DIR/$t/release/libpunktfunk_apple.a"); done
+    [ "${#MAC_LIBS[@]}" -gt 0 ] || { echo "ERROR: BUILD_MAC=1 but MAC_TARGETS is empty" >&2; exit 1; }
+    lipo -create "${MAC_LIBS[@]}" \
+        -output "$STAGE/macos/libpunktfunk_apple.a"
+fi
 
 # Headers dir: the generated C headers (core's with the quic API force-enabled) + a modulemap
 # so Swift can `import PunktfunkCore`. Regenerated first: no build step writes include/.
@@ -181,10 +198,15 @@ module PunktfunkCore {
 }
 EOF
 
-ARGS=(-library "$STAGE/macos/libpunktfunk_apple.a" -headers "$STAGE/include")
+ARGS=()
+if [[ "$BUILD_MAC" == "1" ]]; then
+    ARGS+=(-library "$STAGE/macos/libpunktfunk_apple.a" -headers "$STAGE/include")
+fi
 if [[ "$BUILD_IOS" == "1" ]]; then
     ARGS+=(-library "$TARGET_DIR"/aarch64-apple-ios/release/libpunktfunk_apple.a -headers "$STAGE/include")
-    ARGS+=(-library "$TARGET_DIR"/aarch64-apple-ios-sim/release/libpunktfunk_apple.a -headers "$STAGE/include")
+    if [[ "$BUILD_IOS_SIM" == "1" ]]; then
+        ARGS+=(-library "$TARGET_DIR"/aarch64-apple-ios-sim/release/libpunktfunk_apple.a -headers "$STAGE/include")
+    fi
 fi
 if [[ "$BUILD_TVOS" == "1" ]]; then
     ARGS+=(-library "$TARGET_DIR"/aarch64-apple-tvos/release/libpunktfunk_apple.a -headers "$STAGE/include")
@@ -198,13 +220,16 @@ fi
 # Cargo does NOT fingerprint MACOSX_DEPLOYMENT_TARGET — units cached from a build without
 # it keep their old minos forever. Refuse to ship anything newer than the package floor
 # (objects BELOW it, e.g. rustup's precompiled std at 11.0, are fine and unavoidable).
-obj="$STAGE/macos/libpunktfunk_apple.a"
-bad=$(otool -l "$obj" 2>/dev/null | awk '/minos/ {print $2}' | sort -uV | awk -F. '$1 > 14' | head -1)
-if [[ -n "$bad" ]]; then
-    echo "ERROR: $obj contains objects built for macOS $bad (> 14.0)." >&2
-    echo "Stale cache — rm -rf $TARGET_DIR/{aarch64,x86_64}-apple-darwin and rebuild." >&2
-    exit 1
+if [[ "$BUILD_MAC" == "1" ]]; then
+    obj="$STAGE/macos/libpunktfunk_apple.a"
+    bad=$(otool -l "$obj" 2>/dev/null | awk '/minos/ {print $2}' | sort -uV | awk -F. '$1 > 14' | head -1)
+    if [[ -n "$bad" ]]; then
+        echo "ERROR: $obj contains objects built for macOS $bad (> 14.0)." >&2
+        echo "Stale cache — rm -rf $TARGET_DIR/{aarch64,x86_64}-apple-darwin and rebuild." >&2
+        exit 1
+    fi
 fi
+[ "${#ARGS[@]}" -gt 0 ] || { echo "ERROR: no slices selected (BUILD_MAC/BUILD_IOS are both 0)" >&2; exit 1; }
 
 # -create-xcframework needs a full Xcode (CLT has no xcodebuild) but does NO linking —
 # it only copies the libs and writes the bundle plist, so a beta Xcode is safe here.

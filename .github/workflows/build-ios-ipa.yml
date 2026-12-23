@@ -20,7 +20,9 @@ jobs:
     timeout-minutes: 90
     env:
       CARGO_INCREMENTAL: "0"
+      BUILD_MAC: "0"
       BUILD_IOS: "1"
+      BUILD_IOS_SIM: "0"
       CODESIGN_IDENTITY: "-"
     steps:
       - name: Checkout
@@ -34,15 +36,11 @@ jobs:
       - name: Show Xcode version
         run: xcodebuild -version
 
-      - name: Install Rust 1.96.0 and Apple targets
+      - name: Install Rust 1.96.0 and iOS device target
         run: |
           rustup toolchain install 1.96.0 --profile minimal --component rustfmt,clippy
           rustup default 1.96.0
-          rustup target add --toolchain 1.96.0 \
-            aarch64-apple-darwin \
-            x86_64-apple-darwin \
-            aarch64-apple-ios \
-            aarch64-apple-ios-sim
+          rustup target add --toolchain 1.96.0 aarch64-apple-ios
 
       - name: Cache Cargo registry and target
         uses: Swatinem/rust-cache@v2
@@ -75,7 +73,7 @@ jobs:
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           echo "Building Punktfunk $VERSION from ${GITHUB_SHA}"
 
-      - name: Build PunktfunkCore.xcframework (macOS + iOS slices)
+      - name: Build PunktfunkCore.xcframework (iOS device slice)
         run: bash scripts/build-xcframework.sh
 
       - name: Build iOS app (Release, unsigned)
