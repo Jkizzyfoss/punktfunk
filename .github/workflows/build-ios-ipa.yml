@@ -1,0 +1,166 @@
+name: Build Punktfunk iOS IPA (unsigned)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/build-ios-ipa.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: punktfunk-ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ipa:
+    name: Build unsigned IPA
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: "0"
+      BUILD_IOS: "1"
+      CODESIGN_IDENTITY: "-"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 26.5
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: "26.5"
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Install Rust 1.96.0 and Apple targets
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal --component rustfmt,clippy
+          rustup default 1.96.0
+          rustup target add --toolchain 1.96.0 \
+            aarch64-apple-darwin \
+            x86_64-apple-darwin \
+            aarch64-apple-ios \
+            aarch64-apple-ios-sim
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "."
+          key: punktfunk-ios
+          cache-all-crates: true
+          cache-on-failure: true
+
+      - name: Ensure CMake is available (vendored libopus)
+        run: |
+          BREW=""
+          for B in /opt/homebrew/bin/brew /usr/local/bin/brew; do
+            if [ -x "$B" ]; then BREW="$B"; break; fi
+          done
+          if [ -z "$BREW" ]; then
+            echo "::error::Homebrew not found on the runner"
+            exit 1
+          fi
+          BREW_BIN="$(dirname "$BREW")"
+          export PATH="$BREW_BIN:$PATH"
+          echo "$BREW_BIN" >> "$GITHUB_PATH"
+          command -v cmake >/dev/null || "$BREW" install cmake
+          cmake --version
+
+      - name: Determine version
+        run: |
+          VERSION="$(sed -n 's/^version = "\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)".*/\1/p' Cargo.toml | head -n1)"
+          VERSION="${VERSION:-0.0.0}"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "Building Punktfunk $VERSION from ${GITHUB_SHA}"
+
+      - name: Build PunktfunkCore.xcframework (macOS + iOS slices)
+        run: bash scripts/build-xcframework.sh
+
+      - name: Build iOS app (Release, unsigned)
+        working-directory: clients/apple
+        run: |
+          set -euo pipefail
+          DD="${RUNNER_TEMP}/DerivedData"
+          xcodebuild build \
+            -project Punktfunk.xcodeproj \
+            -scheme Punktfunk-iOS \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$DD" \
+            -skipMacroValidation \
+            -skipPackagePluginValidation \
+            -quiet \
+            MARKETING_VERSION="${VERSION}" \
+            CURRENT_PROJECT_VERSION="${GITHUB_RUN_NUMBER}" \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            DEVELOPMENT_TEAM=""
+
+      - name: Package unsigned IPA
+        working-directory: clients/apple
+        run: |
+          set -euo pipefail
+          APP="${RUNNER_TEMP}/DerivedData/Build/Products/Release-iphoneos/Punktfunk-iOS.app"
+          if [ ! -d "$APP" ]; then
+            echo "::error::Built app not found at $APP"
+            find "${RUNNER_TEMP}/DerivedData/Build/Products" -maxdepth 2 -name '*.app' -print || true
+            exit 1
+          fi
+
+          echo "Built app: $(du -sh "$APP" | cut -f1)"
+          lipo -archs "$APP/Punktfunk-iOS"
+          ls -la "$APP"
+
+          STAGE="${RUNNER_TEMP}/ipa-stage"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/Payload"
+          ditto "$APP" "$STAGE/Payload/Punktfunk-iOS.app"
+
+          # Match upstream's sideload IPA: expose MFi controller protocols App Review rejects.
+          PLIST="$STAGE/Payload/Punktfunk-iOS.app/Info.plist"
+          /usr/libexec/PlistBuddy -c "Delete :UISupportedExternalAccessoryProtocols" "$PLIST" >/dev/null 2>&1 || true
+          /usr/libexec/PlistBuddy -c "Add :UISupportedExternalAccessoryProtocols array" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :UISupportedExternalAccessoryProtocols:0 string com.xiaoji.M2boot" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :UISupportedExternalAccessoryProtocols:1 string com.razer.kishicontrollerv2" "$PLIST"
+
+          # The sideload tool re-signs it with the player's Apple ID; strip anything stale first.
+          find "$STAGE/Payload" -type d -name _CodeSignature -prune -exec rm -rf {} +
+          find "$STAGE/Payload" -name embedded.mobileprovision -delete
+
+          mkdir -p "${GITHUB_WORKSPACE}/dist"
+          OUT="${GITHUB_WORKSPACE}/dist/Punktfunk-iOS-${VERSION}-unsigned.ipa"
+          rm -f "$OUT"
+          (cd "$STAGE" && zip -qry "$OUT" Payload)
+          (cd "${GITHUB_WORKSPACE}/dist" && shasum -a 256 "$(basename "$OUT")" > "$(basename "$OUT").sha256")
+
+          echo "IPANAME=$(basename "$OUT")" >> "$GITHUB_ENV"
+          echo "IPASHA=$(cut -d' ' -f1 "${OUT}.sha256")" >> "$GITHUB_ENV"
+          ls -lh "$OUT"
+          unzip -l "$OUT" | grep -E 'Payload/Punktfunk-iOS\.app/(Info\.plist|Punktfunk-iOS|PlugIns/)' | head -n 20 || true
+
+      - name: Write build summary
+        run: |
+          {
+            echo "### Punktfunk iOS unsigned IPA"
+            echo ""
+            echo "- Version: \`${VERSION}\`"
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- Artifact: \`punktfunk-ios-unsigned-ipa\`"
+            echo "- IPA: \`${IPANAME}\`"
+            echo "- SHA-256: \`${IPASHA}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: punktfunk-ios-unsigned-ipa
+          path: |
+            dist/Punktfunk-iOS-*-unsigned.ipa
+            dist/Punktfunk-iOS-*-unsigned.ipa.sha256
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
